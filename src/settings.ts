@@ -124,11 +124,26 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 		containerEl.empty();
 		containerEl.addClass("dnt-settings");
 
-		containerEl.createEl("h2", { text: "日记模板" });
+		const writer = this.plugin.isPrimary;
+		containerEl.createEl("h2", { text: writer ? "日记模板 · 主版" : "日记模板 · 子版" });
 		containerEl.createEl("p", {
 			cls: "dnt-hint",
-			text: "每次新建（或打开空白）日记时，插件会把这里的模板写进去。模板里的 {{todo_list}} 和 {{mission_list}} 会自动跟随「今天」的日记更新。",
+			text: writer
+				? "这台电脑负责创建日记。启用坚果云时等待同步成功。归档后请保留日期文件名。"
+				: "这台设备只打开已有日记，可以正常编辑和勾选。若找不到日记，请先等待主电脑创建并同步。",
 		});
+		if (writer) {
+			new Setting(containerEl).setName("当前创建状态")
+				.setDesc(this.plugin.creationBlock() ?? "主版已就绪");
+		}
+		new Setting(containerEl).setName("本机最近记录").setDesc("最多保留 50 条日期和操作，不记录笔记内容。")
+			.addButton(button => button.setButtonText("查看记录").onClick(() => {
+				new PreviewModal(this.app, "本机最近记录", this.plugin.recentEvents().join("\n") || "尚无记录").open();
+			}));
+		if (!writer) {
+			this.renderLocationSection(containerEl);
+			return;
+		}
 
 		this.renderTemplateSection(containerEl);
 		this.renderSyncSection(containerEl);
@@ -372,8 +387,7 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 	}
 
 	private async fillNow(): Promise<void> {
-		const count = await this.plugin.fillGapsInWindow();
-		if (count === 0) new Notice("最近的日子没有缺口。");
+		await this.plugin.fillGapsNow();
 	}
 
 	private async preview(): Promise<void> {
@@ -478,21 +492,10 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 		};
 		refresh();
 
-		new Setting(parent)
-			.setName("额外日记文件夹")
-			.setDesc(
-				"旧日记归档在别的文件夹时填这里（多个用逗号分隔），它们也会被纳入年/月节点和「补链接」命令；不会在这些文件夹里新建日记。"
-			)
-			.addText((text) => {
-				text
-					.setPlaceholder("例如：生活/日记")
-					.setValue(this.plugin.settings.extraDailyFolders)
-					.onChange((value) => {
-						this.plugin.settings.extraDailyFolders = value;
-						this.queueSave();
-					});
-				text.inputEl.addClass("dnt-text-wide");
-			});
+		parent.createEl("p", {
+			cls: "dnt-hint",
+			text: "新建位置只影响主版。打开日记会查找整个库，包括所有归档文件夹。"
+		});
 	}
 
 	// ─────────────────────────── 年 / 月节点 ───────────────────────────
@@ -586,7 +589,7 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 	// ─────────────────────────── 自动套用 ───────────────────────────
 
 	private renderAutomationSection(parent: HTMLElement): void {
-		new Setting(parent).setName("自动套用").setHeading();
+		new Setting(parent).setName("自动补建与打开").setHeading();
 
 		new Setting(parent)
 			.setName("自动补建缺失的日记")
@@ -649,33 +652,9 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 					})
 			);
 
-		new Setting(parent)
-			.setName("新建日记时自动套用")
-			.setDesc(
-				"通过双链、其他插件或「日记」核心命令新建出空白日记时，自动写入模板。已在日记文件夹内且文件名符合日期格式的笔记才会生效。"
-			)
-			.addToggle((toggle) =>
-				toggle.setValue(this.plugin.settings.autoApplyOnCreate).onChange(async (value) => {
-					this.plugin.settings.autoApplyOnCreate = value;
-					await this.plugin.saveSettings();
-				})
-			);
-
-		new Setting(parent)
-			.setName("打开空白日记时自动套用")
-			.setDesc("只对正文完全为空的日记生效，绝不会覆盖已经写过的内容。")
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.autoApplyOnOpenEmpty)
-					.onChange(async (value) => {
-						this.plugin.settings.autoApplyOnOpenEmpty = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
 		parent.createEl("p", {
 			cls: "dnt-hint",
-			text: "想给已经写过的笔记补模板，可以用命令「把日记模板插入当前笔记」或「用模板重建当前笔记」。",
+			text: "模板仅在创建日记时写入。若要填写已有的空白日记，请使用「把日记模板插入当前笔记」。"
 		});
 	}
 

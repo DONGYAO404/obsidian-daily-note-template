@@ -121,14 +121,11 @@ await check("重复打开不会覆盖已写内容", async () => {
 	assert.equal(app.vault.getAbstractFileByPath("日记/2026-11-20.md").__content, "我今天已经写过了");
 });
 
-await check("新建空白日记（如点击双链）自动套用模板", async () => {
+await check("外部创建的空白日记可能仍在下载，保留原状", async () => {
 	const { app } = await setup();
-	await app.vault.create(`日记/${tomorrowKey()}.md`, "");
+	const file = await app.vault.create(`日记/${tomorrowKey()}.md`, "");
 	await sleep(150);
-	const file = app.vault.getAbstractFileByPath(`日记/${tomorrowKey()}.md`);
-	assert.ok(file.__content.startsWith("# To-do list"), file.__content);
-	assert.ok(file.__content.includes("- [ ] 喝水 2L"));
-	assert.ok(file.__content.includes("# Exercise"), "Exercise 区块应存在");
+	assert.equal(file.__content, "");
 });
 
 await check("日记文件夹里的普通笔记不会被套模板", async () => {
@@ -547,7 +544,7 @@ await check("关闭「新建时自动套用」后不再写入", async () => {
 	assert.equal(app.vault.getAbstractFileByPath(`日记/${tomorrowKey()}.md`).__content, "");
 });
 
-await check("打开空白日记时补上模板", async () => {
+await check("打开空白日记不会提前写入模板", async () => {
 	const { app, plugin } = await setup();
 	plugin.settings.autoApplyOnCreate = false;
 	const file = await app.vault.create(`日记/${tomorrowKey()}.md`, "");
@@ -555,7 +552,7 @@ await check("打开空白日记时补上模板", async () => {
 	assert.equal(file.__content, "");
 	app.workspace.emit("file-open", file);
 	await sleep(30);
-	assert.ok(file.__content.includes("# To-do list"));
+	assert.equal(file.__content, "");
 });
 
 console.log("命令");
@@ -628,6 +625,99 @@ await check("中文日期格式可以反推出日期", async () => {
 	const parsed = plugin.dateFromFile(file);
 	assert.ok(parsed);
 	assert.equal(parsed.format("YYYY-MM-DD"), "2026-11-23");
+});
+
+console.log("主版与同步");
+
+await check("归档后插件、核心、前后翻页、同步和补建都使用原文件", async () => {
+	const { app, plugin } = await setup();
+	const core = app.internalPlugins.getPluginById("daily-notes").instance;
+	const text = "# To-do list\n- [x] 示例\n";
+	const file = await app.vault.create("日记/" + todayKey() + ".md", text);
+	app.vault.nodes.delete(file.path);
+	file.path = "归档/任意子目录/" + file.name;
+	app.vault.nodes.set(file.path, file);
+	app.vault.emit("rename", file);
+	await plugin.openDailyNote();
+	assert.equal(app.workspace.activeFile, file);
+	assert.equal(await core.getDailyNote(), file);
+	assert.equal(core.getCurrentFileDateTimestamp(), moment().startOf("day").valueOf());
+	const listed = [];
+	core.iterateDailyNotes(f => listed.push(f));
+	assert.deepEqual(listed, [file]);
+	assert.equal(await plugin.syncFromToday(), true);
+	assert.equal(plugin.settings.synced.sourcePath, file.path);
+	assert.equal(plugin.settings.synced.todo[0].checked, true);
+	await plugin.ensureDailyNotes();
+	await plugin.fillGapsInWindow();
+	assert.equal(file.__content, text);
+	assert.equal(app.vault.getFiles().length, 1);
+	plugin.onunload();
+	await assert.rejects(core.getDailyNote(), /默认创建入口/);
+});
+
+await check("并发点击两个按钮和自动补建只创建一次", async () => {
+	const { app, plugin } = await setup();
+	const core = app.internalPlugins.getPluginById("daily-notes").instance;
+	const [file] = await Promise.all([core.getDailyNote(), plugin.openDailyNote(), plugin.ensureDailyNotes()]);
+	assert.equal(file, app.workspace.getActiveFile());
+	assert.equal(file.__content.split("# To-do list").length, 2);
+	assert.equal(app.vault.getFiles().filter(f => f.name === todayKey() + ".md").length, 1);
+});
+
+await check("渲染期间同步到达的文件不被覆盖", async () => {
+	const { app, plugin } = await setup();
+	const original = plugin.renderFor.bind(plugin);
+	plugin.renderFor = async (...args) => {
+		const result = await original(...args);
+		await app.vault.create("归档/" + todayKey() + ".md", "- [x] 保留");
+		return result;
+	};
+	await plugin.openDailyNote();
+	assert.equal(app.workspace.getActiveFile().__content, "- [x] 保留");
+	assert.equal(app.vault.getFiles().length, 1);
+});
+
+await check("坚果云未加载、忙碌、部分失败或同步过期都不补建，成功后重试", async () => {
+	const { app, plugin } = await setup();
+	app.plugins = { enabledPlugins: new Set(["nutstore-sync"]), plugins: {} };
+	await plugin.tick();
+	const status = { lastSyncTime: Date.now() - 3000, baseStatusText: "同步完成" };
+	const sync = { isSyncing: true, sync: { status } };
+	app.plugins.plugins["nutstore-sync"] = sync;
+	await plugin.openDailyNote();
+	sync.isSyncing = false;
+	status.baseStatusText = "✅ 同步完成 (1 个失败)";
+	await plugin.tick();
+	status.baseStatusText = "✅ 同步完成";
+	status.lastSyncTime -= 86400000;
+	await plugin.tick();
+	assert.equal(app.vault.getFiles().length, 0);
+	status.lastSyncTime = Date.now() - 3000;
+	await plugin.tick();
+	assert.ok(app.vault.getAbstractFileByPath("日记/" + todayKey() + ".md"));
+});
+
+await check("重复段保留勾选、合并新增任务，原文不变", async () => {
+	const { app, plugin } = await setup();
+	const text = "# To-do list\n- [ ] A\n## Missions\n- [ ] B\n# To-do list\n- [x] A\n## Missions\n- [x] B\n- [ ] C\n";
+	const f = await app.vault.create("旧/" + todayKey() + ".md", text);
+	await plugin.syncFromToday();
+	assert.equal(plugin.settings.synced.todo.length, 1);
+	assert.equal(plugin.settings.synced.todo[0].checked, true);
+	await plugin.openDailyNote(moment().add(1, "day"));
+	const output = app.workspace.activeFile.__content;
+	assert.ok(output.includes("- [ ] C"));
+	assert.ok(!output.includes("- [ ] B"));
+	assert.equal(f.__content, text);
+});
+
+await check("同日多个文件时不擅自覆盖或新建", async () => {
+	const { app, plugin } = await setup();
+	for (const dir of ["一", "二"]) await app.vault.create(dir + "/" + todayKey() + ".md", dir);
+	await plugin.openDailyNote();
+	assert.equal(app.workspace.activeFile, null);
+	assert.equal(app.vault.getFiles().length, 2);
 });
 
 console.log(`\n插件集成测试：${passed} 通过，${failed} 失败`);

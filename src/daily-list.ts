@@ -130,20 +130,41 @@ export function parseLists(markdown: string, names: SectionNames): ParsedLists {
 		urgent: [],
 		found: { todo: false, mission: false, urgent: false },
 	};
+	// 旧同步冲突可能把整篇模板拼在一起。按栏目合并，保留同一段内的重复任务。
+	const seen = new Map<string, ListItem>();
 	for (const block of splitBlocks(markdown)) {
-		if (!result.found.todo && sameHeading(block.heading, names.todo)) {
-			result.todo = parseItems(block.body);
-			result.found.todo = true;
-		} else if (!result.found.mission && sameHeading(block.heading, names.mission)) {
-			result.mission = parseItems(block.body);
-			result.found.mission = true;
-		} else if (
-			names.urgent &&
-			!result.found.urgent &&
-			sameHeading(block.heading, names.urgent)
-		) {
-			result.urgent = parseItems(block.body);
-			result.found.urgent = true;
+		const section = (["todo", "mission", "urgent"] as const).find(key => {
+			const name = names[key];
+			if (!name) return false;
+			if (sameHeading(block.heading, name)) return true;
+			// 1.8.0 和 1.8.3 的默认任务标题分别使用单、复数。
+			return /^(urgent )?missions?$/i.test(name) &&
+				sameHeading(block.heading.replace(/s$/i, ""), name.replace(/s$/i, ""));
+		});
+		if (!section) continue;
+		const repeated = result.found[section];
+		result.found[section] = true;
+		const counts = new Map<string, number>();
+		const parents: ListItem[] = [];
+		for (const item of parseItems(block.body)) {
+			if (item.blank) {
+				if (!repeated) result[section].push(item);
+				continue;
+			}
+			while (parents.length && parents[parents.length - 1].indent.length >= item.indent.length) parents.pop();
+			const key = JSON.stringify([section, parents.map(p => p.text), item.indent, item.text,
+				item.checked === null, !!item.raw]);
+			parents.push(item);
+			const index = (counts.get(key) ?? 0) + 1;
+			counts.set(key, index);
+			const id = key + ":" + index;
+			const prior = seen.get(id);
+			if (prior) {
+				if (item.checked) prior.checked = true;
+			} else {
+				seen.set(id, item);
+				result[section].push(item);
+			}
 		}
 	}
 	return result;

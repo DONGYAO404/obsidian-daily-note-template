@@ -2,3 +2,6 @@ node_modules/
 test/.build/
 dist/
 *.zip
+/main.js
+/data.json
+.obsidian/

@@ -144,7 +144,7 @@ export class PreviewModal extends Modal {
 		this.contentEl.addClass("dnt-modal");
 		this.contentEl.createEl("p", {
 			cls: "dnt-hint",
-			text: "下面是按当前设置渲染出的日记内容（变量已替换）。确认无误后关闭即可。",
+			text: this.heading === "本机最近记录" ? "操作按时间倒序显示，仅保存在本机。" : "下面是按当前设置渲染出的日记内容（变量已替换）。确认无误后关闭即可。",
 		});
 		const pre = this.contentEl.createEl("pre", { cls: "dnt-preview" });
 		pre.setText(this.text);

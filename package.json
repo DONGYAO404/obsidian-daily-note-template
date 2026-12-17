@@ -1,6 +1,6 @@
 {
   "name": "obsidian-daily-note-template",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "description": "Obsidian 插件：为每个新日记自动套用可编辑的初始模板",
   "author": "陈乔阳",
@@ -16,7 +16,7 @@
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc --noEmit && node esbuild.config.mjs production",
-    "test": "node esbuild.config.mjs test && node test/render.test.mjs && node test/plugin.test.mjs && node test/bundle.test.mjs"
+    "test": "npm run build && node esbuild.config.mjs test && node test/render.test.mjs && node test/plugin.test.mjs && node test/bundle.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

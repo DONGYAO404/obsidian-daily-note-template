@@ -1,5 +1,6 @@
 import {
 	MarkdownView,
+	Platform,
 	Notice,
 	Plugin,
 	TFile,
@@ -18,9 +19,9 @@ import type { RenderResult } from "./template";
 import { moment, type Moment } from "./time";
 import { ConfirmModal, DatePickerModal, PreviewModal } from "./ui";
 
-/** 小工具：等待若干毫秒 */
-const sleep = (ms: number): Promise<void> =>
-	new Promise((resolve) => window.setTimeout(resolve, ms));
+import { CoreBridge, primary, syncBlock } from "./device";
+
+type DailyResult = { file: TFile; cursor: number | null; created: boolean };
 
 interface CoreDailyNotesOptions {
 	folder: string;
@@ -30,10 +31,15 @@ interface CoreDailyNotesOptions {
 export default class DailyNoteTemplatePlugin extends Plugin {
 	settings: DailyTemplateSettings = { ...DEFAULT_SETTINGS };
 
-	/** 本插件自己创建的文件，避免 create 事件重复套用模板 */
-	private pendingCreates = new Set<string>();
-	/** 正在写入模板的文件，避免 open/create 事件互相触发 */
-	private applying = new Set<string>();
+	readonly isPrimary = primary;
+	private bridge = new CoreBridge();
+	private creating = new Map<string, Promise<DailyResult | null>>();
+	private stopped = false;
+	private running = false;
+	private finishedDay = "";
+	private initialDay = moment().format("YYYY-MM-DD");
+	private cursorTimers = new Set<number>();
+	private lastEvent = "";
 	/** 模板文件缺失的提示只弹一次 */
 	private warnedMissingTemplate = false;
 	/** 「今天」的日记被修改后，延迟同步模板列表 */
@@ -59,6 +65,23 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 			callback: () => this.pickDate(),
 		});
 
+		if (this.isPrimary) this.registerPrimaryCommands();
+		this.connectCore();
+		this.registerEvent(this.app.workspace.on("file-open", file => this.handleOpened(file)));
+		this.registerEvent(this.app.vault.on("modify", file => this.handleModified(file)));
+		this.registerEvent(this.app.vault.on("rename", file => this.handleModified(file)));
+		this.app.workspace.onLayoutReady(() => {
+			if (this.stopped) return;
+			this.connectCore();
+			void this.tick();
+			this.registerInterval(window.setInterval(() => {
+				this.connectCore();
+				void this.tick();
+			}, 15_000));
+		});
+	}
+
+	private registerPrimaryCommands(): void {
 		this.addCommand({
 			id: "insert-template",
 			name: "把日记模板插入当前笔记",
@@ -108,48 +131,49 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 			name: "给已有日记补上月份链接",
 			callback: () => void this.linkExistingNow(),
 		});
+	}
 
-		// 任何来源新建的空白日记（点击双链、核心日记插件、其他插件）都会套用模板
-		this.registerEvent(
-			this.app.vault.on("create", (file: TAbstractFile) => {
-				void this.handleCreated(file);
-			})
-		);
-
-		// 打开一篇已存在但内容为空的日记时补上模板
-		this.registerEvent(
-			this.app.workspace.on("file-open", (file) => {
-				void this.handleOpened(file);
-			})
-		);
-
-		// 「今天」的日记一改，模板里的两个列表就跟着更新
-		this.registerEvent(
-			this.app.vault.on("modify", (file: TAbstractFile) => {
-				this.handleModified(file);
-			})
-		);
-
-		// 每分钟检查一次日期是否变了（跨天/休眠唤醒），变了就把缺的日子补上
-		this.registerInterval(
-			window.setInterval(() => {
-				const key = moment().format("YYYY-MM-DD");
-				if (key === this.lastKnownDate) return;
-				this.lastKnownDate = key;
-				void this.ensureDailyNotes();
-			}, 60_000)
-		);
-
-		// 启动后：先同步列表，再确保今天的日记存在，按设置决定是否打开
-		this.app.workspace.onLayoutReady(() => {
-			void this.startupTasks();
+	private connectCore(): void {
+		if (this.stopped) return;
+		this.bridge.attach(this.app, {
+			getDailyNote: async (day) => {
+				const result = await this.resolveDaily(day ?? moment(), true);
+				return result?.file ?? null;
+			},
+			getCurrentFileDateTimestamp: () =>
+				this.dateFromFile(this.app.workspace.getActiveFile())?.valueOf() ?? null,
+			iterateDailyNotes: (visit) => {
+				for (const file of this.app.vault.getMarkdownFiles()) {
+					const day = this.dateFromFile(file);
+					if (day) visit(file, day.valueOf());
+				}
+			},
 		});
 	}
 
 	onunload(): void {
+		this.stopped = true;
+		this.bridge.detach();
 		if (this.syncTimer !== null) window.clearTimeout(this.syncTimer);
-		this.pendingCreates.clear();
-		this.applying.clear();
+		for (const timer of this.cursorTimers) window.clearTimeout(timer);
+		this.cursorTimers.clear();
+	}
+
+	// 仅记录日期和动作，不保存正文、任务、路径或账号。
+	private log(event: string): void {
+		if (this.lastEvent === event) return;
+		this.lastEvent = event;
+		try {
+			const key = "daily-note-template:events";
+			const events = this.app.loadLocalStorage(key);
+			this.app.saveLocalStorage(key, [...(Array.isArray(events) ? events.slice(-49) : []),
+				moment().format("YYYY-MM-DD HH:mm:ss") + " " + event]);
+		} catch { /* 日志不可用时不阻断打开 */ }
+	}
+
+	recentEvents(): string[] {
+		const rows = this.app.loadLocalStorage?.("daily-note-template:events");
+		return Array.isArray(rows) ? rows.slice(-50).reverse() : [];
 	}
 
 	// ─────────────────────────── 设置读写 ───────────────────────────
@@ -234,58 +258,29 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		}
 	}
 
-	/** 所有日记文件夹：主文件夹 + 额外归档文件夹 */
-	dailyFolders(): string[] {
-		const folders: string[] = [this.getFolder()];
-		const raw = this.settings.extraDailyFolders ?? "";
-		for (const part of raw.split(/[,，\n]/)) {
-			const trimmed = part.trim().replace(/^\/+/, "").replace(/\/+$/, "");
-			if (!trimmed) continue;
-			const normalized = normalizePath(trimmed).replace(/^\/+|\/+$/g, "");
-			if (normalized && !folders.includes(normalized)) folders.push(normalized);
-		}
-		return folders;
-	}
-
-	/** 某个文件相对某个日记文件夹的路径；不在该文件夹下返回 null */
-	private relativeTo(file: TFile, folder: string): string | null {
-		if (!folder) return file.path;
-		if (file.path === folder) return null;
-		if (!file.path.startsWith(`${folder}/`)) return null;
-		return file.path.slice(folder.length + 1);
-	}
-
-	/** 判断文件是否位于任一日记文件夹内并符合日期文件名格式 */
-	isDailyNotePath(file: TFile | null): boolean {
-		if (!file || file.extension.toLowerCase() !== "md") return false;
-		const format = this.getDateFormat();
-		for (const folder of this.dailyFolders()) {
-			const relative = this.relativeTo(file, folder);
-			if (relative === null) continue;
-			if (matchesDateFormat(relative.replace(/\.md$/i, ""), format)) return true;
-		}
-		return false;
-	}
-
-	/** 只认主日记文件夹（自动套用、自动补建只在这里发生） */
-	isManagedDailyNote(file: TFile | null): boolean {
-		if (!file || file.extension.toLowerCase() !== "md") return false;
-		const relative = this.relativeTo(file, this.getFolder());
-		if (relative === null) return false;
-		return matchesDateFormat(relative.replace(/\.md$/i, ""), this.getDateFormat());
-	}
-
-	/** 从文件名反推出这篇日记对应的日期 */
+	/** 文件夹只决定新建位置。归档后按日期格式匹配路径末尾，例如 YYYY/MM/DD。 */
 	dateFromFile(file: TFile | null): Moment | null {
-		if (!file) return null;
+		if (!file || file.extension.toLowerCase() !== "md") return null;
 		const format = this.getDateFormat();
-		for (const folder of this.dailyFolders()) {
-			const relative = this.relativeTo(file, folder);
-			if (relative === null) continue;
-			const parsed = moment(relative.replace(/\.md$/i, ""), format, true);
-			if (parsed.isValid()) return parsed;
-		}
-		return null;
+		const suffix = file.path.slice(0, -3).split("/").slice(-format.split("/").length).join("/");
+		if (!matchesDateFormat(suffix, format)) return null;
+		const day = moment(suffix, format, true);
+		return day.isValid() ? day : null;
+	}
+
+	isDailyNotePath(file: TFile | null): boolean {
+		return this.dateFromFile(file) !== null;
+	}
+
+	private matchesFor(day: Moment): TFile[] {
+		const name = day.format(this.getDateFormat()) + ".md";
+		return this.app.vault.getMarkdownFiles().filter(file =>
+			file.path === name || file.path.endsWith("/" + name));
+	}
+
+	private findDaily(day: Moment): TFile | undefined {
+		const matches = this.matchesFor(day);
+		return matches.length === 1 ? matches[0] : undefined;
 	}
 
 	// ─────────────────────────── 模板读取与渲染 ───────────────────────────
@@ -399,7 +394,6 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		const candidates: Array<{ file: TFile; date: Moment }> = [];
 
 		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (!this.isDailyNotePath(file)) continue;
 			const date = this.dateFromFile(file);
 			if (!date || !date.isBefore(day, "day")) continue;
 			candidates.push({ file, date });
@@ -408,6 +402,10 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 		for (const candidate of candidates.slice(0, 3)) {
 			try {
+				if (this.matchesFor(candidate.date).length > 1) {
+					this.log(candidate.date.format("YYYY-MM-DD") + " 同名日记无法唯一确定，跳过继承");
+					continue;
+				}
 				const parsed = parseLists(await this.app.vault.cachedRead(candidate.file), names);
 				if (parsed.found.todo || parsed.found.mission || parsed.found.urgent) {
 					return { todo: parsed.todo, mission: parsed.mission, urgent: parsed.urgent };
@@ -421,7 +419,7 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	/** 从今天的日记同步两个列表（启动、打开、手动命令时调用） */
 	async syncFromToday(force = false): Promise<boolean> {
-		const file = this.app.vault.getAbstractFileByPath(this.getNotePath(moment()));
+		const file = this.findDaily(moment());
 		if (!(file instanceof TFile)) return false;
 		return this.syncFromFile(file, force);
 	}
@@ -473,8 +471,7 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	private handleModified(file: TAbstractFile): void {
 		if (!(file instanceof TFile)) return;
-		if (this.applying.has(file.path)) return;
-		if (!this.isManagedDailyNote(file)) return;
+		if (!this.isPrimary || this.stopped) return;
 
 		const date = this.dateFromFile(file);
 		if (!date || !date.isSame(moment(), "day")) return; // 只跟「今天」的日记同步
@@ -482,12 +479,12 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		if (this.syncTimer !== null) window.clearTimeout(this.syncTimer);
 		this.syncTimer = window.setTimeout(() => {
 			this.syncTimer = null;
-			void this.syncFromFile(file);
+			if (this.findDaily(date) === file) void this.syncFromFile(file);
 		}, 700);
 	}
 
 	private async syncListsNow(): Promise<void> {
-		const file = this.app.vault.getAbstractFileByPath(this.getNotePath(moment()));
+		const file = this.findDaily(moment());
 		if (!(file instanceof TFile)) {
 			new Notice(`还没有今天的日记（${this.getNotePath(moment())}）。`);
 			return;
@@ -514,13 +511,19 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 	getMonthNotePath(day: Moment): string {
 		const folder = this.timeNoteFolder();
 		const name = day.format(this.settings.monthNoteFormat.trim() || "YYYY-MM");
-		return normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
+		const expected = normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
+		if (this.app.vault.getAbstractFileByPath(expected)) return expected;
+		return this.app.vault.getMarkdownFiles().find(f => f.path === name + ".md" ||
+			f.path.endsWith("/" + name + ".md"))?.path ?? expected;
 	}
 
 	getYearNotePath(day: Moment): string {
 		const folder = this.timeNoteFolder();
 		const name = day.format(this.settings.yearNoteFormat.trim() || "YYYY");
-		return normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
+		const expected = normalizePath(folder ? `${folder}/${name}.md` : `${name}.md`);
+		if (this.app.vault.getAbstractFileByPath(expected)) return expected;
+		return this.app.vault.getMarkdownFiles().find(f => f.path === name + ".md" ||
+			f.path.endsWith("/" + name + ".md"))?.path ?? expected;
 	}
 
 	async syncTimeNotesNow(): Promise<void> {
@@ -536,11 +539,10 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	/** 给所有已有日记补上「所属月份」链接，并把年/月节点的清单整理成有序的 */
 	async linkExistingNotes(): Promise<{ total: number; linked: number }> {
-		if (!this.settings.enableTimeNotes) return { total: 0, linked: 0 };
+		if (!this.isPrimary || !this.settings.enableTimeNotes) return { total: 0, linked: 0 };
 
 		const entries: Array<{ file: TFile; date: Moment }> = [];
 		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (!this.isDailyNotePath(file)) continue;
 			const date = this.dateFromFile(file);
 			if (date) entries.push({ file, date });
 		}
@@ -615,7 +617,7 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	/** 确保这一天所属的年节点、月节点存在，并接好链接 */
 	async ensureTimeNotes(day: Moment): Promise<void> {
-		if (!this.settings.enableTimeNotes) return;
+		if (!this.isPrimary || this.stopped || !this.settings.enableTimeNotes) return;
 
 		try {
 			const yearPath = this.getYearNotePath(day);
@@ -696,7 +698,6 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		const found: Array<{ file: TFile; date: Moment }> = [];
 
 		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (!this.isDailyNotePath(file)) continue;
 			const date = this.dateFromFile(file);
 			if (!date || date.format("YYYY-MM") !== target) continue;
 			found.push({ file, date });
@@ -707,22 +708,55 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	// ─────────────────────────── 自动补建 ───────────────────────────
 
-	/** 当前已知的日期，用来发现跨天/休眠唤醒 */
-	private lastKnownDate = moment().format("YYYY-MM-DD");
+	creationBlock(): string | null {
+		if (this.stopped) return "插件已停用";
+		if (!this.isPrimary) return "子版只打开已有日记，请等待主电脑创建并同步";
+		return syncBlock(this.app, moment().startOf("day").valueOf());
+	}
 
-	private async startupTasks(): Promise<void> {
-		await this.syncFromToday();
-		const result = await this.ensureDailyNotes();
-
-		const mode = this.settings.autoOpenMode;
-		if (mode === "off") return;
-		if (mode === "created" && !result.todayCreated) return;
-
-		const key = moment().format("YYYY-MM-DD");
-		if (mode === "daily" && this.settings.lastOpenDate === key) return;
-
-		await this.openDailyNote();
-		await this.markAutoOpened(key);
+	/** 同步没结束就下次再试。跨天只补建，不打断当前编辑。 */
+	private async tick(): Promise<void> {
+		const today = moment();
+		const key = today.format("YYYY-MM-DD");
+		if (this.stopped || this.running || this.finishedDay === key) return;
+		this.running = true;
+		try {
+			const existing = this.matchesFor(today);
+			if (existing.length > 1) {
+				this.log(key + " 同日多文件，暂停自动处理");
+				return;
+			}
+			const mode = this.settings.autoOpenMode;
+			if (!existing.length && !this.isPrimary) {
+				if (mode !== "daily" || key !== this.initialDay || this.settings.lastOpenDate === key) {
+					this.finishedDay = key;
+				}
+				return;
+			}
+			let created = false;
+			if (this.isPrimary) {
+				const reason = this.creationBlock();
+				if (!existing.length && this.settings.autoCreateDailyNote && reason) {
+					this.log(key + " " + reason);
+					return;
+				}
+				await this.syncFromToday();
+				const result = await this.ensureDailyNotes();
+				created = result.todayCreated;
+				if (this.settings.autoCreateDailyNote && !this.findDaily(today) &&
+					this.settings.lastAutoCreateDate !== key) return;
+			}
+			this.finishedDay = key;
+			if (this.stopped || key !== this.initialDay || mode === "off" ||
+				(mode === "created" && !created) || this.settings.lastOpenDate === key) return;
+			const file = this.findDaily(today);
+			if (file) await this.app.workspace.getLeaf(false).openFile(file);
+		} catch (error) {
+			console.error("[日记模板] 自动处理失败", error);
+			this.log(key + " 自动处理失败");
+		} finally {
+			this.running = false;
+		}
 	}
 
 	/**
@@ -732,7 +766,7 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 	 */
 	async ensureDailyNotes(): Promise<{ total: number; todayCreated: boolean }> {
 		const result = { total: 0, todayCreated: false };
-		if (!this.settings.autoCreateDailyNote) return result;
+		if (!this.settings.autoCreateDailyNote || this.creationBlock()) return result;
 
 		const today = moment().startOf("day");
 		const existing = this.collectDailyDates(today);
@@ -757,6 +791,7 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	/** 手动补齐：把最近 N 天内所有空档（包括更早的历史缺口）一次补上 */
 	async fillGapsInWindow(): Promise<number> {
+		if (this.creationBlock()) return 0;
 		const result = { total: 0, todayCreated: false };
 		const today = moment().startOf("day");
 		const existing = this.collectDailyDates(today);
@@ -785,24 +820,19 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		const todayKey = moment().format("YYYY-MM-DD");
 
 		// 今天被主动删掉后，当天不再反复重建
-		if (key === todayKey && this.settings.lastAutoCreateDate === key) return false;
+		if (this.settings.lastAutoCreateDate === key) return false;
 
-		const path = this.getNotePath(day);
-		if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) return false;
-
-		try {
-			await this.createDailyNote(day.clone(), path);
-			result.total += 1;
-			if (key === todayKey) result.todayCreated = true;
-			return true;
-		} catch (error) {
-			console.error("[日记模板] 自动补建日记失败", path, error);
-			return false;
-		}
+		if (this.matchesFor(day).length) return false;
+		const resolved = await this.resolveDaily(day, false);
+		if (!resolved) throw new Error("暂缓补建 " + key);
+		if (!resolved.created) return false;
+		result.total += 1;
+		if (key === todayKey) result.todayCreated = true;
+		return true;
 	}
 
 	private async finishBackfill(today: Moment, result: { total: number }): Promise<void> {
-		if (this.app.vault.getAbstractFileByPath(this.getNotePath(today)) instanceof TFile) {
+		if (this.findDaily(today)) {
 			await this.markAutoCreated(today.format("YYYY-MM-DD"));
 		}
 		if (result.total > 0) {
@@ -810,16 +840,21 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		}
 	}
 
-	private async fillGapsNow(): Promise<void> {
-		const count = await this.fillGapsInWindow();
-		if (count === 0) new Notice("最近的日子没有缺口。");
+	async fillGapsNow(): Promise<void> {
+		const reason = this.creationBlock();
+		if (reason) { new Notice(reason); return; }
+		try {
+			const count = await this.fillGapsInWindow();
+			if (count === 0) new Notice("最近的日子没有缺口。");
+		} catch {
+			new Notice("补建暂停，请在同步完成后重试。");
+		}
 	}
 
 	/** 仓库里已有的日记日期（只算今天及以前），升序 */
 	private collectDailyDates(today: Moment): Moment[] {
 		const dates: Moment[] = [];
 		for (const file of this.app.vault.getMarkdownFiles()) {
-			if (!this.isDailyNotePath(file)) continue;
 			const date = this.dateFromFile(file);
 			if (!date || date.isAfter(today, "day")) continue;
 			dates.push(date);
@@ -842,58 +877,73 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	// ─────────────────────────── 打开 / 创建日记 ───────────────────────────
 
-	async openDailyNote(day?: Moment): Promise<void> {
-		const target = (day ?? moment()).clone();
-		const path = this.getNotePath(target);
-		const existing = this.app.vault.getAbstractFileByPath(path);
+	async openDailyNote(day: Moment = moment()): Promise<void> {
+		const result = await this.resolveDaily(day.clone(), true);
+		if (!result || this.stopped) return;
+		await this.app.workspace.getLeaf(false).openFile(result.file);
+		if (result.created) this.placeCursor(result.file, result.cursor);
+	}
 
-		let file: TFile;
-		let cursor: number | null = null;
-
-		if (existing instanceof TFile) {
-			file = existing;
-		} else if (existing) {
-			new Notice(`无法创建日记：${path} 已被同名文件夹占用。`);
-			return;
-		} else {
-			try {
-				const created = await this.createDailyNote(target, path);
-				file = created.file;
-				cursor = created.cursor;
-			} catch (error) {
-				console.error("[日记模板] 创建日记失败", error);
-				new Notice(`创建日记失败：${path}`);
-				return;
-			}
+	private existing(day: Moment, notify: boolean): DailyResult | null | undefined {
+		const files = this.matchesFor(day);
+		if (files.length === 0) return undefined;
+		if (files.length > 1) {
+			const message = day.format("YYYY-MM-DD") + " 有多篇同名日记，已暂停创建。";
+			if (notify) new Notice(message + "\n" + files.map(file => file.path).join("\n"), 9000);
+			this.log(message);
+			return null;
 		}
+		return { file: files[0], cursor: null, created: false };
+	}
 
-		const leaf = this.app.workspace.getLeaf(false);
-		await leaf.openFile(file);
-
-		if (cursor !== null) {
-			this.placeCursor(file, cursor);
-		} else if (this.settings.autoApplyOnOpenEmpty) {
-			await this.applyTemplateIfEmpty(file, target);
+	/** 所有创建入口共用同一把按日期区分的锁。绝不改写已存在的日记。 */
+	private async resolveDaily(day: Moment, notify: boolean): Promise<DailyResult | null> {
+		if (this.stopped) return null;
+		const key = day.format("YYYY-MM-DD");
+		const existing = this.existing(day, notify);
+		if (existing !== undefined) {
+			if (existing && existing.file.path !== this.getNotePath(day)) this.log(key + " 打开归档日记");
+			return existing;
+		}
+		const pending = this.creating.get(key);
+		if (pending) return pending;
+		const reason = this.creationBlock() || (key === this.settings.lastAutoCreateDate
+			? "这天已有创建记录，文件可能正在移动或同步，已暂停重建" : null);
+		if (reason) {
+			if (notify) new Notice(reason);
+			this.log(key + " " + reason);
+			return null;
+		}
+		const task = this.createDailyNote(day, this.getNotePath(day));
+		this.creating.set(key, task);
+		try {
+			return await task;
+		} catch (error) {
+			const found = this.existing(day, notify);
+			if (found) return found;
+			console.error("[日记模板] 创建失败", error);
+			this.log(key + " 创建失败");
+			if (notify) new Notice(key + " 暂时无法创建，请检查同步状态。");
+			return null;
+		} finally {
+			this.creating.delete(key);
 		}
 	}
 
-	private async createDailyNote(
-		day: Moment,
-		path: string
-	): Promise<{ file: TFile; cursor: number | null }> {
+	private async createDailyNote(day: Moment, path: string): Promise<DailyResult | null> {
+		if (this.creationBlock()) return null;
 		const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 		if (dir) await this.ensureFolder(dir);
-
 		const rendered = await this.renderFor(day, path);
-		this.pendingCreates.add(path);
-		try {
-			const file = await this.app.vault.create(path, rendered.content);
-			await this.ensureTimeNotes(day);
-			return { file, cursor: rendered.cursorOffset };
-		} finally {
-			// 留一点时间给 create 事件，避免事件处理器抢在前面重复写入
-			window.setTimeout(() => this.pendingCreates.delete(path), 1000);
-		}
+		// 渲染期间同步可能已落盘，最终检查与 create 之间不再 await。
+		const found = this.existing(day, false);
+		if (found !== undefined) return found;
+		if (this.creationBlock()) return null;
+		const file = await this.app.vault.create(path, rendered.content);
+		this.log(day.format("YYYY-MM-DD") + " 主版创建");
+		if (!this.stopped && day.isSame(moment(), "day")) await this.markAutoCreated(day.format("YYYY-MM-DD"));
+		await this.ensureTimeNotes(day);
+		return { file, cursor: rendered.cursorOffset, created: true };
 	}
 
 	async ensureFolder(path: string): Promise<void> {
@@ -909,78 +959,21 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 		}
 	}
 
-	/** 文件内容为空时套用模板，返回是否写入成功 */
-	async applyTemplateIfEmpty(file: TFile, day?: Moment): Promise<boolean> {
-		if (this.applying.has(file.path)) return false;
-
-		let current = "";
-		try {
-			current = await this.app.vault.cachedRead(file);
-		} catch {
-			return false;
-		}
-		if (current.trim() !== "") return false;
-
-		const target = day ?? this.dateFromFile(file) ?? moment();
-		this.applying.add(file.path);
-		try {
-			const rendered = await this.renderFor(target, file.path);
-			await this.app.vault.modify(file, rendered.content);
-			await this.ensureTimeNotes(target);
-			this.placeCursor(file, rendered.cursorOffset);
-			return true;
-		} catch (error) {
-			console.error("[日记模板] 套用模板失败", error);
-			new Notice("套用日记模板失败，请查看开发者控制台。");
-			return false;
-		} finally {
-			this.applying.delete(file.path);
-		}
-	}
-
-	private async handleCreated(file: TAbstractFile): Promise<void> {
-		if (!this.settings.autoApplyOnCreate) return;
-		if (!(file instanceof TFile)) return;
-		if (this.pendingCreates.has(file.path)) return;
-		// 只在主日记文件夹里新建时才套模板，归档文件夹里的空笔记不动
-		if (!this.isManagedDailyNote(file)) return;
-
-		try {
-			// 等 Obsidian 把新建文件的内容写完，避免误判为空
-			await sleep(50);
-			if (this.pendingCreates.has(file.path)) return;
-			await this.applyTemplateIfEmpty(file);
-		} catch (error) {
-			console.error("[日记模板] 新建日记自动套用失败", error);
-		}
-	}
-
-	private async handleOpened(file: TFile | null): Promise<void> {
-		if (!file || !(file instanceof TFile)) return;
-		if (!this.isManagedDailyNote(file)) return;
-
-		// 打开「今天」的日记时先对齐一次列表
+	// 同步中的文件也可能短暂为空。自动模板只在 vault.create 时一次性写入。
+	private handleOpened(file: TFile | null): void {
+		if (!file || this.stopped) return;
 		const date = this.dateFromFile(file);
-		if (date && date.isSame(moment(), "day") && !this.applying.has(file.path)) {
-			void this.syncFromFile(file);
-			void this.markAutoOpened(date.format("YYYY-MM-DD"));
-		}
-
-		if (!this.settings.autoApplyOnOpenEmpty) return;
-		if (this.applying.has(file.path) || this.pendingCreates.has(file.path)) return;
-
-		try {
-			await this.applyTemplateIfEmpty(file);
-		} catch (error) {
-			console.error("[日记模板] 打开日记自动套用失败", error);
-		}
+		if (!date?.isSame(moment(), "day")) return;
+		if (this.isPrimary && this.findDaily(date) === file) void this.syncFromFile(file);
+		void this.markAutoOpened(date.format("YYYY-MM-DD"));
 	}
 
 	/** 把光标放到 {{cursor}} 的位置（编辑器可能还没就绪，所以重试几次） */
 	private placeCursor(file: TFile, offset: number | null, attempt = 0): void {
-		if (offset === null) return;
-		window.setTimeout(
+		if (offset === null || this.stopped) return;
+		const timer = window.setTimeout(
 			() => {
+				this.cursorTimers.delete(timer);
 				const view = this.app.workspace.getActiveViewOfType(MarkdownView);
 				if (!view || view.file?.path !== file.path) {
 					if (attempt < 4) this.placeCursor(file, offset, attempt + 1);
@@ -996,10 +989,11 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 				const line = before.split("\n").length - 1;
 				const ch = end - (before.lastIndexOf("\n") + 1);
 				view.editor.setCursor({ line, ch });
-				view.editor.focus();
+				if (!Platform.isMobile) view.editor.focus();
 			},
 			attempt === 0 ? 30 : 80
 		);
+		this.cursorTimers.add(timer);
 	}
 
 	// ─────────────────────────── 命令实现 ───────────────────────────
@@ -1024,8 +1018,13 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 
 	private async insertTemplate(editor: Editor, info: MarkdownFileInfo): Promise<void> {
 		const file = info.file ?? this.app.workspace.getActiveFile();
+		if (file && this.isDailyNotePath(file) && editor.getValue?.().trim()) {
+			new Notice("这篇日记已有内容，为避免重复，已取消插入。");
+			return;
+		}
 		const day = this.dateFromFile(file) ?? moment();
 		const rendered = await this.renderFor(day, file?.path ?? "未命名.md");
+		if (file && this.isDailyNotePath(file) && editor.getValue?.().trim()) return;
 		const base = editor.posToOffset(editor.getCursor());
 		editor.replaceSelection(rendered.content);
 		if (rendered.cursorOffset !== null) {

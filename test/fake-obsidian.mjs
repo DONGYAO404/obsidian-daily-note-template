@@ -27,6 +27,7 @@ export function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export const Platform = { isMobile: false };
 export const notices = [];
 
 export class Notice {
@@ -344,13 +345,22 @@ export function createApp(options = {}) {
 		__settingTabs: [],
 		__ribbons: [],
 	};
+	const storage = new Map();
+	app.loadLocalStorage = key => storage.get(key);
+	app.saveLocalStorage = (key, value) => storage.set(key, value);
 	app.vault = new FakeVault();
 	app.workspace = new FakeWorkspace(app);
 	if (options.coreDailyNotes) {
+		const instance = {
+			options: options.coreDailyNotes,
+			async getDailyNote() { throw new Error("不应调用默认创建入口"); },
+			getCurrentFileDateTimestamp() { return null; },
+			iterateDailyNotes() {},
+		};
 		app.internalPlugins = {
 			getPluginById(id) {
 				if (id !== "daily-notes") return null;
-				return { instance: { options: options.coreDailyNotes } };
+				return { instance };
 			},
 		};
 	}
