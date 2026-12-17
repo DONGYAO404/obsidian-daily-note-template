@@ -1,7 +1,7 @@
 {
   "id": "daily-note-template",
   "name": "日记模板 · 子版",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "minAppVersion": "1.4.0",
   "description": "按日期打开全库已有日记，不自动创建或填充。",
   "author": "Dongyao",

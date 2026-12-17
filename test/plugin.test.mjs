@@ -101,6 +101,49 @@ await check("设置页在两种模板来源下都能完整渲染", async () => {
 
 console.log("打开 / 新建日记");
 
+await check("内置目录留空时，两个日历按钮共用唯一的嵌套日记目录", async () => {
+	const { app, plugin } = await setup({ coreDailyNotes: {} });
+	await app.vault.createFolder("归档");
+	await app.vault.createFolder("归档/日记");
+	const core = app.internalPlugins.getPluginById("daily-notes").instance;
+	const file = await core.getDailyNote();
+	assert.equal(file.path, `归档/日记/${todayKey()}.md`);
+	await app.vault.modify(file, "- [x] 完成");
+	await plugin.openDailyNote();
+	assert.equal(app.workspace.getActiveFile(), file);
+	assert.equal(file.__content, "- [x] 完成");
+	assert.equal(app.vault.getAbstractFileByPath(`${todayKey()}.md`), null);
+	assert.equal(app.vault.getAbstractFileByPath("日记"), null);
+});
+
+await check("旧文件留在根目录，自动补建和手动新建进入指定目录", async () => {
+	const { app, plugin } = await setup({ coreDailyNotes: { folder: "笔记/日记" } });
+	const old = await app.vault.create(dayKey(-2) + ".md", "- [x] 历史记录");
+	await plugin.ensureDailyNotes();
+	for (const key of [dayKey(-1), todayKey()]) {
+		assert.ok(app.vault.getAbstractFileByPath("笔记/日记/" + key + ".md"));
+		assert.equal(app.vault.getAbstractFileByPath(key + ".md"), null);
+	}
+	await plugin.openDailyNote(moment().subtract(2, "days"));
+	assert.equal(app.workspace.getActiveFile(), old);
+	assert.equal(old.__content, "- [x] 历史记录");
+	await plugin.openDailyNote(moment().add(1, "day"));
+	assert.equal(app.workspace.getActiveFile().path, "笔记/日记/" + tomorrowKey() + ".md");
+});
+
+await check("目录冲突时不猜测归档位置，并保留自定义路径和显式根目录", async () => {
+	const { app, plugin } = await setup({ coreDailyNotes: { folder: "" } });
+	assert.equal(plugin.getFolder(), "日记");
+	await app.vault.createFolder("甲/日记");
+	await app.vault.createFolder("乙/日记");
+	assert.equal(plugin.getFolder(), "日记");
+	plugin.settings.folder = "指定/每天";
+	assert.equal(plugin.getFolder(), "指定/每天");
+	plugin.settings.useCoreDailyNotes = false;
+	plugin.settings.folder = "";
+	assert.equal(plugin.getFolder(), "");
+});
+
 await check("打开今日日记：自动创建并写入默认模板", async () => {
 	const { app, plugin } = await setup();
 	await plugin.openDailyNote(moment());

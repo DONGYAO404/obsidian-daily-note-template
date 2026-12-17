@@ -266,6 +266,9 @@ export class FakeVault extends Emitter {
 	getAbstractFileByPath(path) {
 		return this.nodes.get(path) ?? null;
 	}
+	getAllLoadedFiles() {
+		return [...this.nodes.values()];
+	}
 	async create(path, content = "") {
 		if (this.nodes.has(path)) throw new Error(`文件已存在：${path}`);
 		const file = new TFile(path);

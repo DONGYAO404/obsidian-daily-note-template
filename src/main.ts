@@ -228,10 +228,20 @@ export default class DailyNoteTemplatePlugin extends Plugin {
 	/** 当前实际使用的日记文件夹（相对仓库根目录，根目录返回空字符串） */
 	getFolder(): string {
 		const core = this.settings.useCoreDailyNotes ? this.getCoreDailyNotesOptions() : null;
-		const raw = core ? core.folder : this.settings.folder;
+		// 核心日记默认目录为空，不能让它盖掉插件的日记目录。
+		const raw = core?.folder.trim() || this.settings.folder;
 		const trimmed = (raw ?? "").trim().replace(/^\/+/, "").replace(/\/+$/, "");
 		if (!trimmed || trimmed === ".") return "";
-		return normalizePath(trimmed).replace(/^\/+|\/+$/g, "");
+		const folder = normalizePath(trimmed).replace(/^\/+|\/+$/g, "");
+		// 仅自动解析默认目录。显式指定的路径和已有的顶层目录优先。
+		if (this.settings.useCoreDailyNotes && !core?.folder.trim() &&
+			folder === DEFAULT_SETTINGS.folder && !this.app.vault.getAbstractFileByPath(folder)) {
+			const candidates = this.app.vault.getAllLoadedFiles().filter(
+				item => item instanceof TFolder && item.name === folder
+			);
+			if (candidates.length === 1) return candidates[0].path;
+		}
+		return folder;
 	}
 
 	getDateFormat(): string {

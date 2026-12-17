@@ -438,7 +438,7 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 
 		const core = this.plugin.getCoreDailyNotesOptions();
 		const coreDesc = core
-			? `当前读取到：文件夹「${core.folder || "仓库根目录"}」，文件名格式「${core.format}」。`
+			? `内置日记文件夹${core.folder.trim() ? "为「" + core.folder + "」" : "未指定"}，文件名格式为「${core.format}」。`
 			: "没有读取到 Obsidian「日记」核心插件的设置（可能未启用），请使用下面的自定义设置。";
 
 		new Setting(parent)
@@ -454,21 +454,26 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 
 		const useCore = this.plugin.settings.useCoreDailyNotes;
 
-		new Setting(parent)
-			.setName("日记文件夹")
-			.setDesc("留空表示放在仓库根目录。跟随核心插件时此项不生效。")
-			.addText((text) => {
-				text
-					.setPlaceholder("日记")
-					.setValue(this.plugin.settings.folder)
-					.onChange((value) => {
-						this.plugin.settings.folder = value;
-						this.queueSave();
-						refresh();
-					});
-				text.inputEl.disabled = useCore;
-				text.inputEl.addClass("dnt-text-wide");
-			});
+		const coreFolder = useCore && !!core?.folder.trim();
+		if (this.plugin.isPrimary) {
+			new Setting(parent)
+				.setName("新建日记文件夹")
+				.setDesc(coreFolder
+					? "侧边栏新建、跨天创建和补建都使用内置日记的文件夹。关闭跟随后可单独指定。"
+					: "留空使用根目录。跟随内置日记且未指定目录时，默认会查找库内唯一的「日记」文件夹。")
+				.addText((text) => {
+					text
+						.setPlaceholder("日记")
+						.setValue(coreFolder ? this.plugin.getFolder() : this.plugin.settings.folder)
+						.onChange((value) => {
+							this.plugin.settings.folder = value;
+							this.queueSave();
+							refresh();
+						});
+					text.inputEl.disabled = coreFolder;
+					text.inputEl.addClass("dnt-text-wide");
+				});
+		}
 
 		new Setting(parent)
 			.setName("文件名格式")
@@ -476,19 +481,21 @@ export class DailyTemplateSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				text
 					.setPlaceholder("YYYY-MM-DD")
-					.setValue(this.plugin.settings.dateFormat)
+					.setValue(useCore && core ? core.format : this.plugin.settings.dateFormat)
 					.onChange((value) => {
 						this.plugin.settings.dateFormat = value;
 						this.queueSave();
 						refresh();
 					});
-				text.inputEl.disabled = useCore;
+				text.inputEl.disabled = useCore && !!core;
 				text.inputEl.addClass("dnt-text-wide");
 			});
 
 		const exampleEl = parent.createEl("p", { cls: "dnt-hint dnt-path-example" });
 		const refresh = (): void => {
-			exampleEl.setText(`按当前设置，今天的日记会创建在：${this.plugin.pathExample(moment())}`);
+			exampleEl.setText(this.plugin.isPrimary
+				? `找不到已有日记时，新建路径为 ${this.plugin.pathExample(moment())}`
+				: `在全库查找 ${moment().format(this.plugin.getDateFormat())}.md，子版不会新建。`);
 		};
 		refresh();
 
